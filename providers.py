@@ -1,0 +1,48 @@
+import os
+import httpx
+from dotenv import load_dotenv
+
+load_dotenv()
+
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+
+PROVIDERS = {
+    "groq": {
+        "url": "https://groq.com",
+        "key": GROQ_API_KEY,
+        "model": "llama-3.1-8b-instant",
+        "cost_per_1k": 0.005,
+    },
+    "gemini": {
+        "url": "https://googleapis.com",
+        "key": GEMINI_API_KEY,
+        "model": "gemini-2.0-flash",
+        "cost_per_1k": 0.01,
+    },
+}
+
+async def call_provider(provider_name: str, payload: dict, chaos_fail_provider: str | None = None):
+    if chaos_fail_provider and chaos_fail_provider.lower() == provider_name.lower():
+        raise RuntimeError(f"Chaos simulated failure for {provider_name}")
+
+    cfg = PROVIDERS[provider_name]
+    req_body = {
+        "model": cfg["model"],
+        "messages": payload.get("messages", []),
+        "temperature": payload.get("temperature", 0.7),
+    }
+    if "tools" in payload:
+        req_body["tools"] = payload["tools"]
+
+    headers = {
+        "Authorization": f"Bearer {cfg['key']}",
+        "Content-Type": "application/json",
+    }
+
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        res = await client.post(cfg["url"], json=req_body, headers=headers)
+        if res.status_code == 429 or res.status_code >= 500:
+            raise RuntimeError(f"{provider_name} returned HTTP {res.status_code}")
+        res.raise_for_status()
+        return res.json()
