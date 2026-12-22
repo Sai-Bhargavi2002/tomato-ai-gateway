@@ -7,19 +7,23 @@ load_dotenv()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 
+GROQ_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
+GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+
 PROVIDERS = {
     "groq": {
-        "url": "https://groq.com",
+        "url": GROQ_ENDPOINT,
         "key": GROQ_API_KEY,
-        "model": "llama-3.1-8b-instant",
+        "model": "openai/gpt-oss-20b",
         "cost_per_1k": 0.005,
     },
     "gemini": {
-        "url": "https://googleapis.com",
+        "url": GEMINI_ENDPOINT,
         "key": GEMINI_API_KEY,
-        "model": "gemini-2.0-flash",
+        "model": "gemini-3.5-flash-lite",
         "cost_per_1k": 0.01,
     },
+    
 }
 
 async def call_provider(provider_name: str, payload: dict, chaos_fail_provider: str | None = None):
