@@ -5,13 +5,15 @@ import json
 import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from dotenv import load_dotenv
 
 from providers import PROVIDERS, call_provider
 from database import init_db, get_conn, TRACE_QUEUE, trace_worker
 from guardrails import sanitize_messages, check_blocked_topics, validate_json_output
 from cache import get_cached_response, store_cached_response, CACHE_STATS
+from evals import run_prompt_comparison
+from dashboard import compute_metrics, render_dashboard_html
 
 load_dotenv()
 ENABLE_EVAL_HOOKS = os.getenv("ENABLE_EVAL_HOOKS", "true").lower() == "true"
@@ -25,7 +27,6 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Tomato AI Gateway", lifespan=lifespan)
 
-# In-memory sliding window for RPM rate limiting: { api_key: [timestamp1, timestamp2, ...] }
 REQUEST_TIMESTAMPS: dict[str, list[float]] = {}
 CIRCUIT_FAILURES = {"groq": 0, "gemini": 0}
 CIRCUIT_OPEN_UNTIL = {"groq": 0.0, "gemini": 0.0}
@@ -46,6 +47,21 @@ def check_rate_limit(api_key: str, rpm: int):
         raise HTTPException(status_code=429, detail=f"Rate limit exceeded ({rpm} RPM)")
     timestamps.append(now)
     REQUEST_TIMESTAMPS[api_key] = timestamps
+
+def get_registered_prompt(prompt_name: str, prompt_version: str | None = None) -> str | None:
+    conn = get_conn()
+    if prompt_version:
+        row = conn.execute(
+            "SELECT system_prompt FROM prompts WHERE name = ? AND version = ?",
+            (prompt_name, prompt_version),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT system_prompt FROM prompts WHERE name = ? AND is_active = 1",
+            (prompt_name,),
+        ).fetchone()
+    conn.close()
+    return row["system_prompt"] if row else None
 
 @app.get("/")
 def health():
@@ -74,7 +90,61 @@ async def eval_create_team(request: Request):
     conn.close()
     return {"api_key": api_key}
 
-# --- CORE GATEWAY ENDPOINT (M1 - M5) ---
+# --- M6: PROMPT REGISTRY ENDPOINTS (No Redeploy Needed) ---
+@app.get("/api/prompts")
+def list_prompts():
+    conn = get_conn()
+    rows = [dict(r) for r in conn.execute("SELECT * FROM prompts ORDER BY name, version").fetchall()]
+    conn.close()
+    return {"prompts": rows}
+
+@app.post("/api/prompts")
+async def upsert_prompt(request: Request):
+    body = await request.json()
+    name = body["name"]
+    version = body["version"]
+    system_prompt = body["system_prompt"]
+    activate = body.get("activate", False)
+
+    conn = get_conn()
+    if activate:
+        conn.execute("UPDATE prompts SET is_active = 0 WHERE name = ?", (name,))
+    conn.execute(
+        "INSERT OR REPLACE INTO prompts (name, version, system_prompt, is_active) VALUES (?, ?, ?, ?)",
+        (name, version, system_prompt, 1 if activate else 0),
+    )
+    conn.commit()
+    conn.close()
+    return {"status": "saved", "name": name, "version": version, "is_active": activate}
+
+@app.post("/api/prompts/{name}/activate/{version}")
+def activate_prompt(name: str, version: str):
+    conn = get_conn()
+    exists = conn.execute("SELECT 1 FROM prompts WHERE name = ? AND version = ?", (name, version)).fetchone()
+    if not exists:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Prompt version not found")
+    conn.execute("UPDATE prompts SET is_active = 0 WHERE name = ?", (name,))
+    conn.execute("UPDATE prompts SET is_active = 1 WHERE name = ? AND version = ?", (name, version))
+    conn.commit()
+    conn.close()
+    return {"status": "activated", "name": name, "version": version}
+
+# --- M7 & G1: EVAL RUNNER & OBSERVABILITY DASHBOARD ---
+@app.post("/api/evals/run")
+async def trigger_eval(prompt_name: str = "refund_agent"):
+    return await run_prompt_comparison(prompt_name)
+
+@app.get("/api/metrics")
+def get_metrics():
+    return compute_metrics(CIRCUIT_FAILURES, CIRCUIT_OPEN_UNTIL, CACHE_STATS)
+
+@app.get("/dashboard", response_class=HTMLResponse)
+def observability_dashboard():
+    metrics = compute_metrics(CIRCUIT_FAILURES, CIRCUIT_OPEN_UNTIL, CACHE_STATS)
+    return HTMLResponse(content=render_dashboard_html(metrics))
+
+# --- CORE GATEWAY ENDPOINT (M1 - M6) ---
 @app.post("/v1/chat/completions")
 async def chat_completions(
     request: Request,
@@ -99,7 +169,15 @@ async def chat_completions(
         raise HTTPException(status_code=402, detail="Team INR budget exhausted")
 
     payload = await request.json()
-    raw_messages = payload.get("messages", [])
+    raw_messages = list(payload.get("messages", []))
+
+    # M6: Optional prompt registry injection (e.g. "prompt_name": "refund_agent")
+    prompt_name = payload.pop("prompt_name", None)
+    prompt_version = payload.pop("prompt_version", None)
+    if prompt_name:
+        reg_prompt = get_registered_prompt(prompt_name, prompt_version)
+        if reg_prompt:
+            raw_messages = [{"role": "system", "content": reg_prompt}] + raw_messages
 
     # M5: Blocked topics & PII redaction BEFORE calling any LLM
     blocked_list = [t for t in team["blocked_topics"].split(",") if t.strip()]
@@ -139,7 +217,7 @@ async def chat_completions(
             data = await call_provider(provider, payload, chaos_fail)
             content = data["choices"][0]["message"].get("content", "")
 
-            # M5: JSON schema/format validation with 1 automatic repair retry
+            # M5: JSON validation with 1 automatic repair retry
             if require_json and content:
                 is_valid, result = validate_json_output(content)
                 if not is_valid:
@@ -160,7 +238,6 @@ async def chat_completions(
             cost_inr = round((tokens / 1000.0) * PROVIDERS[provider]["cost_per_1k"] * 84.0, 4)
             latency_ms = round((time.time() - start_time) * 1000, 2)
 
-            # Update team spend in SQLite & enqueue async trace
             conn = get_conn()
             conn.execute("UPDATE teams SET spent_inr = spent_inr + ? WHERE api_key = ?", (cost_inr, api_key))
             conn.commit()

@@ -1,7 +1,6 @@
 import sqlite3
 import asyncio
 import time
-from typing import Optional
 
 DB_PATH = "tomato.db"
 TRACE_QUEUE: asyncio.Queue = asyncio.Queue()
@@ -47,6 +46,14 @@ def init_db():
             created_at REAL
         )
     """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS eval_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            prompt_name TEXT,
+            results_json TEXT,
+            created_at REAL
+        )
+    """)
     # Seed default demo team & prompt versions
     cur.execute(
         "INSERT OR IGNORE INTO teams (api_key, policy, rpm, budget_inr) VALUES (?, ?, ?, ?)",
@@ -58,7 +65,7 @@ def init_db():
     )
     cur.execute(
         "INSERT OR IGNORE INTO prompts (name, version, system_prompt, is_active) VALUES (?, ?, ?, ?)",
-        ("refund_agent", "v2", "You are a strict Tomato support agent. Verify order status before issuing refunds.", 1),
+        ("refund_agent", "v2", "You are a strict Tomato support agent. Verify order status and order ID before issuing refunds, refuse unsupported requests like crypto, and escalate to a human if unsure.", 1),
     )
     conn.commit()
     conn.close()
