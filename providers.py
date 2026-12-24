@@ -23,7 +23,6 @@ PROVIDERS = {
         "model": "gemini-3.5-flash-lite",
         "cost_per_1k": 0.01,
     },
-    
 }
 
 async def call_provider(provider_name: str, payload: dict, chaos_fail_provider: str | None = None):
@@ -44,7 +43,8 @@ async def call_provider(provider_name: str, payload: dict, chaos_fail_provider: 
         "Content-Type": "application/json",
     }
 
-    async with httpx.AsyncClient(timeout=20.0) as client:
+    print(f"[PROVIDER] Calling {provider_name} ({cfg['model']})...")
+    async with httpx.AsyncClient(timeout=10.0) as client:
         res = await client.post(cfg["url"], json=req_body, headers=headers)
         if res.status_code == 429 or res.status_code >= 500:
             raise RuntimeError(f"{provider_name} returned HTTP {res.status_code}")
