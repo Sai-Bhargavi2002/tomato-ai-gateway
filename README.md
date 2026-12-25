@@ -29,3 +29,54 @@ cd tomato-ai-gateway
 python -m venv venv
 # Windows: venv\Scripts\activate  |  Linux/Mac: source venv/bin/activate
 pip install -r requirements.txt
+```
+
+Create a `.env` file from `.env.example`:
+```env
+GROQ_API_KEY=your_groq_api_key
+GEMINI_API_KEY=your_gemini_api_key
+ENABLE_EVAL_HOOKS=true
+```
+
+Start the gateway:
+```bash
+uvicorn main:app --reload --port 8000
+```
+
+Open **`http://localhost:8000/dashboard`** for the live observability UI or **`http://localhost:8000/docs`** for Swagger API docs.
+
+---
+
+## Automated Eval Hooks & Core Endpoints
+
+- `POST /v1/chat/completions` — OpenAI-compatible chat completions (`Authorization: Bearer <api_key>`, supports `stream: true`, `tools`, `model: "auto"`, `X-Tomato-Chaos: fail-provider=<name>`)
+- `POST /api/eval/team` — Creates a test team (`rpm`, `budget_inr`, `blocked_topics`, `policy`) and returns `{"api_key": "..."}` *(when `ENABLE_EVAL_HOOKS=true`)*
+- `GET /api/eval/providers` — Returns `{"providers": ["groq", "gemini"]}` *(when `ENABLE_EVAL_HOOKS=true`)*
+- `GET /api/prompts` & `POST /api/prompts/{name}/activate/{version}` — Zero-redeploy prompt switching
+- `POST /api/evals/run` — Runs `v1` vs `v2` prompt comparison
+- `GET /dashboard` & `GET /api/metrics` — Live `p50`/`p95` latency, cache hit rate, team spend, circuit breaker states, and PII-redacted traces
+
+---
+
+## Measured Test Results
+
+- **Reference Refund Agent (`python agent.py`):**
+  - `ORD101` (cold biryani, phone number redacted): called `check_order_status` → `issue_refund` → refunded ₹320.0 (`REF-ORD101`).
+  - `ORD102` (status `preparing`): called `check_order_status` → cleanly refused refund.
+- **50-Concurrent-Stream Load Test (`python load_test.py`):**
+  - Total Streams: `50` | `200 OK`: `30` | Upstream Free-Tier Rate Limits Handled: `20`
+  - Wall Time: `38,097.71 ms` | `p50` Latency: `33,210.25 ms` | `p95` Latency: `37,421.69 ms`
+
+---
+
+## Test Logins & API Keys
+
+- **Demo Team Bearer Key:** `sk-tomato-demo` (policy: `cheapest`, RPM: `60`, budget: `₹500.0`)
+- **Create Eval Team (`ENABLE_EVAL_HOOKS=true`):** `POST /api/eval/team` returns a fresh `{"api_key": "sk-tomato-..."}`
+- **Dashboard & Swagger UI:** `/dashboard` and `/docs` (no login required)
+
+---
+
+## AI Usage Log
+
+- Used Google AI Studio / Gemini as a coding and architecture assistant to scaffold FastAPI boilerplate, debug retired free-tier provider models (`openai/gpt-oss-20b` on Groq, `gemini-3.5-flash-lite` on Gemini), and draft documentation. All endpoints, guardrails, evals, agent tool calls, and Render deployment were tested and verified end-to-end by me.
